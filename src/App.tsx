@@ -1,20 +1,29 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, Flame, Upload } from 'lucide-react';
 import { ImportAndBanksView } from './components/ImportAndBanksView';
-import { PracticeView, type PracticeMode } from './components/PracticeView';
+import { PracticeHub, type StartMode } from './components/PracticeHub';
+import { PracticeSessionView } from './components/PracticeSessionView';
 import { WrongPoolView } from './components/WrongPoolView';
 import { DEMO_BANK_NAME, DEMO_QUESTIONS } from './data/demoQuestions';
 import { DEFAULT_SETTINGS, loadAppState, saveFullState } from './db/storage';
-import type {
-  AppSettings,
-  BackupPayload,
-  DraftQuestion,
-  ImportSummary,
-  Question,
-  QuestionBank,
+import {
+  QUESTION_TYPE_LABELS,
+  type AppSettings,
+  type BackupPayload,
+  type DraftQuestion,
+  type ImportSummary,
+  type Question,
+  type QuestionBank,
+  type QuestionType,
+  type StudySession,
 } from './types';
 import { triggerBlobDownload } from './utils/parsers';
-import { computeFingerprint, createQuestionFromDraft, generateId } from './utils/questionUtils';
+import {
+  computeFingerprint,
+  createQuestionFromDraft,
+  generateId,
+  shuffleArray,
+} from './utils/questionUtils';
 
 type NavTab = 'practice' | 'wrong' | 'import';
 
@@ -24,15 +33,20 @@ interface ToastState {
   onUndo?: () => void;
 }
 
+const MOCK_EXAM_TIME_SEC = 20 * 60; // 20 minutes
+const MOCK_EXAM_MAX_QUESTIONS = 100;
+
 export function App() {
   const [hydrated, setHydrated] = useState(false);
   const [banks, setBanks] = useState<QuestionBank[]>([]);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [sessions, setSessions] = useState<StudySession[]>([]);
 
   const [activeTab, setActiveTab] = useState<NavTab>('practice');
-  const [practiceMode, setPracticeMode] = useState<PracticeMode>('all');
-  const [selectedBankId, setSelectedBankId] = useState<string>('all');
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [hubDefaultBankId, setHubDefaultBankId] = useState<string>('all');
+  const [hubDefaultMode, setHubDefaultMode] = useState<StartMode>('practice');
 
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -54,6 +68,7 @@ export function App() {
       setBanks(state.banks);
       setQuestions(state.questions);
       setSettings(state.settings);
+      setSessions(state.sessions);
       setHydrated(true);
     });
     return () => {
@@ -63,24 +78,138 @@ export function App() {
 
   useEffect(() => {
     if (!hydrated) return;
-    void saveFullState({ banks, questions, settings });
-  }, [hydrated, banks, questions, settings]);
+    void saveFullState({ banks, questions, settings, sessions });
+  }, [hydrated, banks, questions, settings, sessions]);
 
   const totalWrongCount = useMemo(
     () => questions.filter((q) => q.inWrongPool).length,
     [questions]
   );
 
-  const currentBankTitle = useMemo(() => {
+  const activeSession = useMemo(
+    () => (activeSessionId ? sessions.find((s) => s.id === activeSessionId) ?? null : null),
+    [activeSessionId, sessions]
+  );
+
+  const headerTitle = useMemo(() => {
     if (activeTab === 'wrong') return '错题本';
     if (activeTab === 'import') return '题库导入与管理';
-    if (selectedBankId === 'all') {
-      return practiceMode === 'wrong' ? '全部题库（只刷错题）' : '期末随机刷题';
+    if (activeSession) return activeSession.title;
+    return '期末刷题';
+  }, [activeTab, activeSession]);
+
+  const handleStartPractice = useCallback(
+    (params: { mode: StartMode; bankId: string; typeFilter: 'all' | QuestionType }) => {
+      const pool = questions.filter((q) => {
+        if (params.bankId !== 'all' && q.bankId !== params.bankId) return false;
+        if (params.mode === 'wrong' && !q.inWrongPool) return false;
+        if (params.typeFilter !== 'all' && q.type !== params.typeFilter) return false;
+        return true;
+      });
+
+      if (pool.length === 0) {
+        showToast({ message: '当前筛选条件下没有可刷题目' });
+        return;
+      }
+
+      const bankLabel =
+        params.bankId === 'all'
+          ? '全部题库'
+          : banks.find((b) => b.id === params.bankId)?.name ?? '题库';
+      const modeLabel = params.mode === 'wrong' ? '只刷错题' : '随机刷题';
+      const typeSuffix =
+        params.typeFilter === 'all' ? '' : ` · ${QUESTION_TYPE_LABELS[params.typeFilter]}`;
+
+      const now = Date.now();
+      const newSession: StudySession = {
+        id: generateId('ses'),
+        kind: params.mode === 'wrong' ? 'wrong' : 'practice',
+        title: `${bankLabel} · ${modeLabel}${typeSuffix}`,
+        bankId: params.bankId,
+        typeFilter: params.typeFilter,
+        deckIds: shuffleArray(pool.map((q) => q.id)),
+        currentIndex: 0,
+        answers: {},
+        startedAt: now,
+        updatedAt: now,
+        elapsedSec: 0,
+        status: 'in_progress',
+        correctCount: 0,
+        wrongCount: 0,
+        answeredCount: 0,
+      };
+
+      setSessions((prev) => [newSession, ...prev].slice(0, 40));
+      setActiveSessionId(newSession.id);
+      setActiveTab('practice');
+    },
+    [questions, banks, showToast]
+  );
+
+  const handleStartMockExam = useCallback(() => {
+    if (questions.length === 0) {
+      showToast({ message: '请先导入题库再开始模拟考试' });
+      return;
     }
-    const found = banks.find((b) => b.id === selectedBankId);
-    const name = found?.name ?? '期末随机刷题';
-    return practiceMode === 'wrong' ? `${name}（错题）` : name;
-  }, [activeTab, selectedBankId, banks, practiceMode]);
+
+    const picked = shuffleArray(questions.map((q) => q.id)).slice(0, MOCK_EXAM_MAX_QUESTIONS);
+    const now = Date.now();
+    const newSession: StudySession = {
+      id: generateId('mock'),
+      kind: 'mock',
+      title: `模拟考试（${picked.length}题 · 20分钟）`,
+      bankId: 'all',
+      typeFilter: 'all',
+      deckIds: picked,
+      currentIndex: 0,
+      answers: {},
+      startedAt: now,
+      updatedAt: now,
+      elapsedSec: 0,
+      timeLimitSec: MOCK_EXAM_TIME_SEC,
+      status: 'in_progress',
+      correctCount: 0,
+      wrongCount: 0,
+      answeredCount: 0,
+    };
+
+    setSessions((prev) => [newSession, ...prev].slice(0, 40));
+    setActiveSessionId(newSession.id);
+    setActiveTab('practice');
+  }, [questions, showToast]);
+
+  const handleUpdateSession = useCallback((updated: StudySession) => {
+    setSessions((prev) => {
+      const rest = prev.filter((s) => s.id !== updated.id);
+      return [updated, ...rest].slice(0, 40);
+    });
+  }, []);
+
+  const handleDeleteSession = useCallback(
+    (sessionId: string) => {
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      if (activeSessionId === sessionId) {
+        setActiveSessionId(null);
+      }
+      showToast({ message: '已删除该刷题记录' });
+    },
+    [activeSessionId, showToast]
+  );
+
+  const handleRestartSame = useCallback(
+    (session: StudySession) => {
+      if (session.kind === 'mock') {
+        handleStartMockExam();
+      } else {
+        handleStartPractice({
+          mode: session.kind === 'wrong' ? 'wrong' : 'practice',
+          bankId: session.bankId,
+          typeFilter: session.typeFilter,
+        });
+      }
+    },
+    [handleStartMockExam, handleStartPractice]
+  );
 
   const handleCommitImport = useCallback(
     (params: {
@@ -168,9 +297,9 @@ export function App() {
       dedupeAcrossAllBanks: false,
     });
     setActiveTab('practice');
-    setPracticeMode('all');
+    setActiveSessionId(null);
     if (summary.added === 0) {
-      showToast({ message: '示例题库已在本地，直接开始刷题吧！' });
+      showToast({ message: '示例题库已在本地，点击「开始刷题」即可体验' });
     }
   }, [handleCommitImport, showToast]);
 
@@ -199,6 +328,37 @@ export function App() {
       })
     );
   }, []);
+
+  const handleRecordBatchAnswers = useCallback(
+    (results: { questionId: string; isCorrect: boolean }[]) => {
+      const now = Date.now();
+      const map = new Map(results.map((r) => [r.questionId, r.isCorrect]));
+      setQuestions((prev) =>
+        prev.map((q) => {
+          const res = map.get(q.id);
+          if (res === undefined) return q;
+          if (res) {
+            return {
+              ...q,
+              attemptCount: q.attemptCount + 1,
+              correctCount: q.correctCount + 1,
+              lastAnsweredAt: now,
+            };
+          }
+          return {
+            ...q,
+            attemptCount: q.attemptCount + 1,
+            wrongCount: q.wrongCount + 1,
+            inWrongPool: true,
+            everWrong: true,
+            lastAnsweredAt: now,
+            lastWrongAt: now,
+          };
+        })
+      );
+    },
+    []
+  );
 
   const handleMarkMastered = useCallback(
     (questionId: string) => {
@@ -238,12 +398,12 @@ export function App() {
     (bankId: string) => {
       setBanks((prev) => prev.filter((b) => b.id !== bankId));
       setQuestions((prev) => prev.filter((q) => q.bankId !== bankId));
-      if (selectedBankId === bankId) {
-        setSelectedBankId('all');
+      if (hubDefaultBankId === bankId) {
+        setHubDefaultBankId('all');
       }
       showToast({ message: '已删除题库' });
     },
-    [selectedBankId, showToast]
+    [hubDefaultBankId, showToast]
   );
 
   const handleRenameBank = useCallback(
@@ -266,11 +426,12 @@ export function App() {
 
   const handleExportBackup = useCallback(() => {
     const payload: BackupPayload = {
-      version: 1,
+      version: 2,
       exportedAt: Date.now(),
       banks,
       questions,
       settings,
+      sessions,
     };
     const dateStr = new Date().toISOString().slice(0, 10);
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -278,7 +439,7 @@ export function App() {
     });
     triggerBlobDownload(blob, `期末刷题备份_${dateStr}.json`);
     showToast({ message: '完整备份已导出 (.json)' });
-  }, [banks, questions, settings, showToast]);
+  }, [banks, questions, settings, sessions, showToast]);
 
   const handleRestoreBackup = useCallback(
     (payload: BackupPayload, mode: 'replace' | 'merge') => {
@@ -288,7 +449,12 @@ export function App() {
         if (payload.settings) {
           setSettings({ ...DEFAULT_SETTINGS, ...payload.settings });
         }
-        setSelectedBankId('all');
+        if (Array.isArray(payload.sessions)) {
+          setSessions(payload.sessions);
+        } else {
+          setSessions([]);
+        }
+        setActiveSessionId(null);
         showToast({
           message: `已完整恢复 ${payload.banks.length} 个题库、${payload.questions.length} 道题目`,
         });
@@ -341,14 +507,24 @@ export function App() {
   const handleClearAll = useCallback(() => {
     setBanks([]);
     setQuestions([]);
-    setSelectedBankId('all');
-    setPracticeMode('all');
+    setSessions([]);
+    setActiveSessionId(null);
+    setHubDefaultBankId('all');
+    setHubDefaultMode('practice');
     showToast({ message: '已清空全部本地数据' });
   }, [showToast]);
 
   const handleUpdateSettings = useCallback((partial: Partial<AppSettings>) => {
     setSettings((prev) => ({ ...prev, ...partial }));
   }, []);
+
+  const handleSwitchNavTab = (tab: NavTab) => {
+    setActiveTab(tab);
+    // Clicking 刷题 always opens the clean Practice Hub instead of jumping directly into a question
+    if (tab === 'practice') {
+      setActiveSessionId(null);
+    }
+  };
 
   const navItems: { id: NavTab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'practice', label: '刷题', icon: <BookOpen className="h-[18px] w-[18px]" /> },
@@ -363,29 +539,28 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-[#F4F5F7] text-[#1F2329]">
-      {/* Clean Pure-White Top Header (Learning-Platform Style) */}
+      {/* Clean Pure-White Top Header */}
       <header className="sticky top-0 z-30 border-b border-[#EBECEF] bg-white">
         <div className="mx-auto flex h-13 max-w-4xl items-center justify-between px-4 sm:h-14 sm:px-6">
-          {/* Mobile centered title / Desktop left title */}
           <button
             type="button"
-            onClick={() => setActiveTab('practice')}
+            onClick={() => handleSwitchNavTab('practice')}
             className="flex min-w-0 items-center gap-2 text-left"
           >
             <span className="h-4 w-1 shrink-0 rounded-[1px] bg-[#3A8BFF] sm:h-[18px]" />
             <span className="truncate text-[16px] font-semibold text-[#1F2329] sm:text-[17px]">
-              {currentBankTitle}
+              {headerTitle}
             </span>
           </button>
 
-          {/* Desktop Clean Underline Tabs */}
+          {/* Desktop Navigation Tabs */}
           <nav className="hidden h-full items-center gap-6 sm:flex">
             {navItems.map((item) => {
               const active = activeTab === item.id;
               return (
                 <button
                   key={item.id}
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => handleSwitchNavTab(item.id)}
                   className={`relative flex h-full items-center gap-1.5 px-1 text-[14px] font-medium transition ${
                     active ? 'text-[#3A8BFF]' : 'text-[#646A73] hover:text-[#1F2329]'
                   }`}
@@ -408,10 +583,12 @@ export function App() {
             })}
           </nav>
 
-          {/* Mobile compact right total */}
-          <span className="shrink-0 text-xs text-[#8C95A4] sm:hidden">
-            共 {questions.length} 题
-          </span>
+          {/* Mobile right info (only on Hub/Wrong/Import; hidden during active session for cleanliness) */}
+          {!activeSession && (
+            <span className="shrink-0 text-xs text-[#8C95A4] sm:hidden">
+              共 {questions.length} 题
+            </span>
+          )}
         </div>
       </header>
 
@@ -421,31 +598,49 @@ export function App() {
           <div className="bg-white py-24 text-center text-sm text-[#8C95A4]">正在加载本地题库...</div>
         ) : (
           <>
-            {activeTab === 'practice' && (
-              <PracticeView
-                banks={banks}
-                questions={questions}
-                settings={settings}
-                mode={practiceMode}
-                selectedBankId={selectedBankId}
-                onModeChange={setPracticeMode}
-                onBankChange={setSelectedBankId}
-                onUpdateSettings={handleUpdateSettings}
-                onRecordAnswer={handleRecordAnswer}
-                onMarkMastered={handleMarkMastered}
-                onGoImport={() => setActiveTab('import')}
-                onLoadDemo={handleLoadDemo}
-              />
-            )}
+            {activeTab === 'practice' &&
+              (activeSession ? (
+                <PracticeSessionView
+                  session={activeSession}
+                  banks={banks}
+                  questions={questions}
+                  settings={settings}
+                  onUpdateSession={handleUpdateSession}
+                  onRecordAnswer={handleRecordAnswer}
+                  onRecordBatchAnswers={handleRecordBatchAnswers}
+                  onMarkMastered={handleMarkMastered}
+                  onBackToHub={() => setActiveSessionId(null)}
+                  onRestartSame={handleRestartSame}
+                />
+              ) : (
+                <PracticeHub
+                  banks={banks}
+                  questions={questions}
+                  sessions={sessions}
+                  settings={settings}
+                  defaultBankId={hubDefaultBankId}
+                  defaultMode={hubDefaultMode}
+                  onUpdateSettings={handleUpdateSettings}
+                  onStartPractice={handleStartPractice}
+                  onStartMockExam={handleStartMockExam}
+                  onResumeSession={(sid) => {
+                    setActiveSessionId(sid);
+                    setActiveTab('practice');
+                  }}
+                  onDeleteSession={handleDeleteSession}
+                  onGoImport={() => setActiveTab('import')}
+                  onLoadDemo={handleLoadDemo}
+                />
+              ))}
 
             {activeTab === 'wrong' && (
               <WrongPoolView
                 banks={banks}
                 questions={questions}
                 onStartWrongPractice={(bankId) => {
-                  setSelectedBankId(bankId);
-                  setPracticeMode('wrong');
-                  setActiveTab('practice');
+                  setHubDefaultBankId(bankId);
+                  setHubDefaultMode('wrong');
+                  handleStartPractice({ mode: 'wrong', bankId, typeFilter: 'all' });
                 }}
                 onMarkMastered={handleMarkMastered}
                 onRestoreToWrongPool={handleRestoreToWrongPool}
@@ -463,9 +658,9 @@ export function App() {
                 onRenameBank={handleRenameBank}
                 onDeleteQuestion={handleDeleteQuestion}
                 onStartBankPractice={(bankId) => {
-                  setSelectedBankId(bankId);
-                  setPracticeMode('all');
-                  setActiveTab('practice');
+                  setHubDefaultBankId(bankId);
+                  setHubDefaultMode('practice');
+                  handleStartPractice({ mode: 'practice', bankId, typeFilter: 'all' });
                 }}
                 onLoadDemo={handleLoadDemo}
                 onClearAll={handleClearAll}
@@ -483,7 +678,7 @@ export function App() {
             return (
               <button
                 key={item.id}
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => handleSwitchNavTab(item.id)}
                 className={`relative flex flex-col items-center justify-center gap-0.5 py-1 text-[11px] font-medium transition ${
                   active ? 'text-[#3A8BFF]' : 'text-[#8C95A4]'
                 }`}

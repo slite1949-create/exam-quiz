@@ -36,12 +36,43 @@ export interface AppSettings {
   instantSubmitSingle: boolean;
 }
 
+export type SessionKind = 'practice' | 'wrong' | 'mock';
+
+export interface SessionAnswer {
+  selectedKeys: string[];
+  shortInput: string;
+  submitted: boolean;
+  selfGraded: boolean | null;
+  isCorrect: boolean | null;
+}
+
+export interface StudySession {
+  id: string;
+  kind: SessionKind;
+  title: string;
+  bankId: string;
+  typeFilter: 'all' | QuestionType;
+  deckIds: string[];
+  currentIndex: number;
+  answers: Record<string, SessionAnswer>;
+  startedAt: number;
+  updatedAt: number;
+  completedAt?: number;
+  elapsedSec: number;
+  timeLimitSec?: number; // e.g., 1200 for 20-min mock exam
+  status: 'in_progress' | 'completed';
+  correctCount: number;
+  wrongCount: number;
+  answeredCount: number;
+}
+
 export interface BackupPayload {
   version: number;
   exportedAt: number;
   banks: QuestionBank[];
   questions: Question[];
   settings?: AppSettings;
+  sessions?: StudySession[];
 }
 
 export interface DraftQuestion {

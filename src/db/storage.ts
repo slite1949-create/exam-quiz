@@ -1,4 +1,4 @@
-import type { AppSettings, Question, QuestionBank } from '../types';
+import type { AppSettings, Question, QuestionBank, StudySession } from '../types';
 
 const DB_NAME = 'exam_sprint_local_db';
 const DB_VERSION = 1;
@@ -8,6 +8,7 @@ export interface StoredState {
   banks: QuestionBank[];
   questions: Question[];
   settings: AppSettings;
+  sessions: StudySession[];
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -62,16 +63,17 @@ function loadFallback(): StoredState {
   try {
     const raw = localStorage.getItem(FALLBACK_KEY);
     if (!raw) {
-      return { banks: [], questions: [], settings: DEFAULT_SETTINGS };
+      return { banks: [], questions: [], settings: DEFAULT_SETTINGS, sessions: [] };
     }
     const parsed = JSON.parse(raw) as Partial<StoredState>;
     return {
       banks: Array.isArray(parsed.banks) ? parsed.banks : [],
       questions: Array.isArray(parsed.questions) ? parsed.questions : [],
       settings: { ...DEFAULT_SETTINGS, ...(parsed.settings ?? {}) },
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
     };
   } catch {
-    return { banks: [], questions: [], settings: DEFAULT_SETTINGS };
+    return { banks: [], questions: [], settings: DEFAULT_SETTINGS, sessions: [] };
   }
 }
 
@@ -86,16 +88,20 @@ function saveFallback(state: StoredState): void {
 export async function loadAppState(): Promise<StoredState> {
   try {
     const db = await openDatabase();
-    const [banks, questions, settings] = await Promise.all([
+    const [banks, questions, settings, sessions] = await Promise.all([
       readAllFromStore<QuestionBank>(db, 'banks'),
       readAllFromStore<Question>(db, 'questions'),
       readMeta<AppSettings>(db, 'settings'),
+      readMeta<StudySession[]>(db, 'sessions'),
     ]);
     db.close();
     return {
       banks: banks.sort((a, b) => b.createdAt - a.createdAt),
       questions: questions.sort((a, b) => a.createdAt - b.createdAt),
       settings: { ...DEFAULT_SETTINGS, ...(settings ?? {}) },
+      sessions: Array.isArray(sessions)
+        ? sessions.sort((a, b) => b.updatedAt - a.updatedAt)
+        : [],
     };
   } catch {
     return loadFallback();
@@ -122,6 +128,7 @@ export async function saveFullState(state: StoredState): Promise<void> {
       }
 
       metaStore.put({ key: 'settings', value: state.settings });
+      metaStore.put({ key: 'sessions', value: state.sessions.slice(0, 40) });
 
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
